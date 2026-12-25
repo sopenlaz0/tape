@@ -1,6 +1,7 @@
 namespace tape_blood
 
-pub const DIRECT_MAX_BYTES: u64 = 12 * 1024 * 1024
+pub const DIRECT_MAX_BYTES: u64 = 2 * 1024 * 1024
+pub const DIRECT_FALLBACK_MAX_BYTES: u64 = 12 * 1024 * 1024
 
 @derive(Copy, std.Eq, std.Show)
 pub struct PcmWavInfo {
@@ -151,6 +152,9 @@ pub fn wav_duration_seconds(info: PcmWavInfo) -> f64 {
     info.data_len.to_f64() / info.byte_rate.to_f64()
 }
 
+/// 2-pass coarse-to-fine integer VAD silence splitter:
+/// Pass 1 samples every 8th sample across 50ms windows in 1/8th the memory reads;
+/// Pass 2 refines exact 20ms frame boundaries around the winning coarse window.
 pub fn find_silence_split(
     wav: [u8],
     info: PcmWavInfo,
@@ -175,12 +179,58 @@ pub fn find_silence_split(
         return (target_byte / align) * align
     }
 
+    let coarse_raw = info.byte_rate.to_u64() / 20
+    let coarse_bytes = if coarse_raw > frame_bytes { (coarse_raw / align) * align } else { frame_bytes }
+    let coarse_stride = if align >= 2 { align * 8 } else { 16 }
+
+    let fine_lo = lo
+    let fine_hi = hi
+
+    // Pass 1: coarse 50ms scan with 8x sample stride
+    if hi - lo > coarse_bytes * 2 {
+        let best_coarse_pos = lo
+        let best_coarse_energy = std.u64.MAX
+        let pos = lo
+        while pos + coarse_bytes <= hi {
+            let energy: u64 = 0
+            let abs_start = info.data_offset + pos
+            let abs_end = abs_start + coarse_bytes
+            if abs_end > wav.len {
+                break
+            }
+            let p = abs_start
+            while p + 1 < abs_end {
+                let b0 = wav[p].to_u32()
+                let b1 = wav[p + 1].to_u32()
+                let u = b0 + b1 * 256
+                let mag: u64 = if u >= 32768 { (65536 - u).to_u64() } else { u.to_u64() }
+                energy += mag
+                p += coarse_stride
+            }
+            if energy < best_coarse_energy {
+                best_coarse_energy = energy
+                best_coarse_pos = pos
+                if best_coarse_energy == 0 {
+                    break
+                }
+            }
+            pos += coarse_bytes
+        }
+        fine_lo = if best_coarse_pos > lo + frame_bytes { best_coarse_pos - frame_bytes } else { lo }
+        fine_hi = if best_coarse_pos + coarse_bytes + frame_bytes < hi {
+            best_coarse_pos + coarse_bytes + frame_bytes
+        } else {
+            hi
+        }
+    }
+
+    // Pass 2: fine 20ms frame refinement around winning window
     let best_pos = (target_byte / align) * align
     let best_energy = std.u64.MAX
-    let pos = lo
-    while pos + frame_bytes <= hi {
+    let fpos = fine_lo
+    while fpos + frame_bytes <= fine_hi {
         let energy: u64 = 0
-        let abs_start = info.data_offset + pos
+        let abs_start = info.data_offset + fpos
         let abs_end = abs_start + frame_bytes
         if abs_end > wav.len {
             break
@@ -192,16 +242,16 @@ pub fn find_silence_split(
             let u = b0 + b1 * 256
             let mag: u64 = if u >= 32768 { (65536 - u).to_u64() } else { u.to_u64() }
             energy += mag
-            p += 4
+            p += align
         }
         if energy < best_energy {
             best_energy = energy
-            best_pos = pos + ((frame_bytes / 2) / align) * align
+            best_pos = fpos + ((frame_bytes / 2) / align) * align
             if best_energy == 0 {
                 break
             }
         }
-        pos += frame_bytes
+        fpos += frame_bytes
     }
     best_pos
 }

@@ -113,7 +113,7 @@ test "pdf export validates with pdf.parse_doc and pdf.check_doc (fallback + syst
         let md_sample = "# Weekly Engineering Recap\n\n## សង្ខេប / Summary\n\n- បានពិភាក្សាអំពីប្រព័ន្ធ Sakura AI Accounting និង GDT e-Filing.\n- Native Blood PDF exporter runs in under 5 ms.\n\n> Quoted action item from meeting.\n\n---\n\n```blood\nlet x = 42\n```\n"
 
         // 1. Helvetica Type1 fallback
-        let fb_pdf = markdown_to_pdf_with_font("Weekly Recap", md_sample, .None)
+        let fb_pdf = markdown_to_pdf_cached("Weekly Recap", md_sample, .None)
         let fb_doc = try { pdf.parse_doc(fb_pdf)? } catch { _ => { assert false; return } }
         let fb_chk = try { pdf.check_doc(fb_pdf, mut fb_doc)? } catch { _ => { assert false; return } }
         assert fb_chk.pages == 1
@@ -132,7 +132,7 @@ test "pdf export validates with pdf.parse_doc and pdf.check_doc (fallback + syst
         for i in 0..90 {
             long_md.push_str("- Action item #$i: verify Blood native indexing, search, and Khmer Unicode PDF layout.\n")
         }
-        let multi_pdf = markdown_to_pdf_with_font("Long Notes", long_md.to_str() ?? "", .None)
+        let multi_pdf = markdown_to_pdf_cached("Long Notes", long_md.to_str() ?? "", .None)
         let multi_doc = try { pdf.parse_doc(multi_pdf)? } catch { _ => { assert false; return } }
         let multi_chk = try { pdf.check_doc(multi_pdf, mut multi_doc)? } catch { _ => { assert false; return } }
         assert multi_chk.pages >= 2
@@ -156,21 +156,22 @@ test "mcp json-rpc initialize, tools/list, and tools/call" {
 
         let cfg = make_test_cfg(tape_dir, db_path)
         let db = try { open_index_db(db_path)? } catch { _ => { assert false; return } }
+        let cache = new_mcp_cache()
 
         // initialize
-        let init_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let init_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
         assert init_r is .Some(s) && s.contains("\"protocolVersion\":\"2024-11-05\"")
 
         // notification -> no output
-        let notif_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let notif_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         assert notif_r.is_none()
 
         // ping
-        let ping_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+        let ping_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
         assert ping_r is .Some(s) && s.contains("\"id\":\"p1\"")
 
         // tools/list
-        let list_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        let list_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
         assert list_r is .Some(s)
             && s.contains("search_tapes")
             && s.contains("list_tapes")
@@ -178,20 +179,20 @@ test "mcp json-rpc initialize, tools/list, and tools/call" {
             && s.contains("export_pdf")
 
         // tools/call -> search_tapes
-        let search_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"Blood\",\"limit\":5}}}")
+        let search_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"Blood\",\"limit\":5}}}")
         assert search_r is .Some(s) && s.contains("Demo Meeting.recap.md") && s.contains("\"isError\":false")
 
         // tools/call -> list_tapes
-        let tapes_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tapes\",\"arguments\":{\"limit\":5}}}")
+        let tapes_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tapes\",\"arguments\":{\"limit\":5}}}")
         assert tapes_r is .Some(s) && s.contains("Demo Meeting")
 
         // tools/call -> read_tape
-        let read_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_tape\",\"arguments\":{\"name\":\"Demo Meeting\"}}}")
+        let read_r = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_tape\",\"arguments\":{\"name\":\"Demo Meeting\"}}}")
         assert read_r is .Some(s) && s.contains("Tested MCP server in Blood")
 
         // tools/call -> export_pdf
         let pdf_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export_pdf\",\"arguments\":{\"input_path\":\"$rc_path\",\"output_path\":\"$out_pdf\"}}}"
-        let pdf_r = handle_mcp_line(cfg, mut db, pdf_req)
+        let pdf_r = handle_mcp_line_cached(cfg, mut db, mut cache, pdf_req)
         assert pdf_r is .Some(s) && s.contains("\"isError\":false")
         let pdf_bytes = try { std.sys.Fs.read(out_pdf)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
         let parsed = try { pdf.parse_doc(pdf_bytes)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
@@ -232,4 +233,95 @@ test "audio MIME sniffing, WAV slicing, and single-alloc base64 STT payload" {
 
     let paths = companion_paths("/tmp/Test Note.m4a")
     assert paths == .Some(("Test Note", "/tmp/Test Note.transcript.txt", "/tmp/Test Note.recap.md", "/tmp/Test Note.pdf"))
+}
+
+test "SearchIndex bloom mask, PdfFontCache, McpCache invalidation, and 2-pass integer VAD" {
+    provide { std.sys.Host } {
+        // 1. SearchIndex + 64-bit bloom mask filtering
+        let docs: Vec<IndexedRow> = [
+            IndexedRow {
+                path: "/tmp/t/A.recap.md",
+                name: "A.recap.md",
+                stem: "A",
+                kind: "recap",
+                mtime_ns: 100,
+                size_bytes: 64,
+                content: "# សង្ខេប\nបានពិភាក្សាអំពីប្រព័ន្ធ Sakura AI Accounting ។",
+            },
+            IndexedRow {
+                path: "/tmp/t/B.transcript.txt",
+                name: "B.transcript.txt",
+                stem: "B",
+                kind: "transcript",
+                mtime_ns: 90,
+                size_bytes: 40,
+                content: "Quarterly budget review and timeline sync.",
+            },
+        ]
+        let sidx = build_search_index(move docs)
+        let kh = search_index_query(mut sidx, "ប្រព័ន្ធ", 5)
+        assert kh.len() == 1
+        assert kh[0].stem == "A"
+        assert kh[0].snippet.contains("[ប្រព័ន្ធ]")
+
+        let nomatch = search_index_query(mut sidx, "zqxwkv_missing", 5)
+        assert nomatch.is_empty()
+
+        // 2. PdfFontCache roundtrip + PDF validation
+        let fcache = load_pdf_font_cache()
+        let md_src = "# របាយការណ៍\n\n- សាកល្បង PdfFontCache និង flat used_cp.\n"
+        let cached_pdf = markdown_to_pdf_with_cache("Cache Test", md_src, fcache)
+        let pdoc = try { pdf.parse_doc(cached_pdf)? } catch { _ => { assert false; return } }
+        let pchk = try { pdf.check_doc(cached_pdf, mut pdoc)? } catch { _ => { assert false; return } }
+        assert pchk.pages == 1
+
+        // 3. McpCache warm hit + directory/file mtime invalidation
+        let dir = try { make_test_dir("mcpcache")? } catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+        let tape_dir = std.path.join(dir, "tape")
+        let db_path = std.path.join(dir, "index.db")
+        let _ = try { std.sys.Fs.make_dir_all(tape_dir)? }
+        let f1 = std.path.join(tape_dir, "Alpha.recap.md")
+        let _ = try { std.sys.Fs.write_atomic(f1, std.bytes.of_str("# Alpha\nFirst note.\n"))? }
+
+        let cfg = make_test_cfg(tape_dir, db_path)
+        let db = try { open_index_db(db_path)? } catch { _ => { assert false; return } }
+        let cache = new_mcp_cache()
+
+        let r1 = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"Alpha\",\"limit\":5}}}")
+        assert r1 is .Some(s) && s.contains("Alpha.recap.md")
+
+        // Warm hit on same mtimes
+        let r2 = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"First\",\"limit\":5}}}")
+        assert r2 is .Some(s) && s.contains("Alpha.recap.md")
+
+        // Add a second file and ensure cache detects it automatically
+        let f2 = std.path.join(tape_dir, "Beta.recap.md")
+        let _ = try { std.sys.Fs.write_atomic(f2, std.bytes.of_str("# Beta\nUniqueBananaToken.\n"))? }
+        let r3 = handle_mcp_line_cached(cfg, mut db, mut cache, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"UniqueBananaToken\",\"limit\":5}}}")
+        assert r3 is .Some(s) && s.contains("Beta.recap.md")
+
+        bsqlite.Database.close(move db)
+
+        // 4. 2-pass coarse-to-fine integer VAD silence splitting
+        let info = PcmWavInfo {
+            sample_rate: 16000,
+            channels: 1,
+            bits_per_sample: 16,
+            byte_rate: 32000,
+            block_align: 2,
+            data_offset: 44,
+            data_len: 128000,
+        }
+        let wb = std.bytes.Bytes.with_capacity(44 + 128000)
+        write_pcm_wav_header(mut wb, info, 128000)
+        for i in 0..128000 {
+            // Silent zone from byte 60000..68000, non-zero elsewhere
+            let b: u8 = if i >= 60000 && i < 68000 { 0 } else { 50 }
+            wb.push_byte(b)
+        }
+        let wav = std.bytes.Bytes.into_vec(move wb)
+        let split = find_silence_split(wav, info, 64000, 32000)
+        assert split >= 60000 && split <= 68000
+    }
 }

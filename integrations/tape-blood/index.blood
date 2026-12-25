@@ -39,7 +39,7 @@ pub struct TapeContent {
     pub content: str
 }
 
-priv struct IndexedRow {
+pub struct IndexedRow {
     pub path: str
     pub name: str
     pub stem: str
@@ -47,6 +47,17 @@ priv struct IndexedRow {
     pub mtime_ns: i64
     pub size_bytes: i64
     pub content: str
+}
+
+/// In-memory hot search index with precomputed lowercased strings, 64-bit character
+/// bloom masks, and a reused `fuzzy.Matcher` instance.
+pub struct SearchIndex {
+    pub docs: Vec<IndexedRow>
+    pub names_lower: Vec<str>
+    pub texts_lower: Vec<str>
+    pub name_masks: Vec<u64>
+    pub doc_masks: Vec<u64>
+    pub matcher: fuzzy.Matcher
 }
 
 pub fn doc_kind_and_stem(name: str) -> Option<(str, str)> {
@@ -308,151 +319,224 @@ pub fn store_audio_cache(
 
 priv fn split_query_tokens(q: str) -> Vec<str> {
     let out: Vec<str> = []
-    let parts = q.trim().split(" ")
-    for i in 0..parts.len() {
-        let p = parts[i].trim()
-        if !p.is_empty() {
-            out.push(p)
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        let ws = b == 32 || b == 9 || b == 10 || b == 13
+        if ws {
+            if in_tok {
+                let tok = q[start..i].clone()
+                if !tok.is_empty() {
+                    out.push(move tok)
+                }
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
         }
+    }
+    if in_tok && start < q.len() {
+        out.push(q[start..q.len()].clone())
     }
     out
 }
 
-priv fn make_snippet(content: str, hit_line: str, needle: str) -> str {
-    let base = if !hit_line.trim().is_empty() {
-        hit_line.trim()
-    } else {
-        // Fallback: find first occurrence of needle in content or first non-empty lines
-        let lo_c = ascii_lower(content)
-        let lo_n = ascii_lower(needle)
-        let pos_opt: Option<u64> = if !lo_n.is_empty() { try { lo_c.find(lo_n)? } } else { .None }
-        match pos_opt {
-            .Some(pos) => {
-                let start = content.floor_char_boundary(if pos > 60 { pos - 60 } else { 0 })
-                let end = content.floor_char_boundary(if pos + 140 < content.len() { pos + 140 } else { content.len() })
-                let mid = content[start..end].trim().replace("\n", " ")
-                if start > 0 { "...$mid..." } else { mid }
+@inline
+priv fn bloom_bit_for_code(x: u64) -> u64 {
+    let bit = ((x * 2654435761) >> 26) & 63
+    1u64 << bit
+}
+
+/// Computes a 64-bit UTF-8 character bloom mask over a lowercased string (ignoring whitespace).
+pub fn compute_bloom_mask(lower_s: str) -> u64 {
+    let b: [u8] = lower_s
+    let n = b.len
+    let mask: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < 128 {
+            if c != 32 && c != 9 && c != 10 && c != 13 {
+                mask = mask | bloom_bit_for_code(c.to_u64())
             }
-            .None => {
-                let head = truncate_chars(content.trim().replace("\n", " "), 160)
-                head
+            i += 1
+        } else if c < 0xE0 {
+            if i + 1 < n {
+                let code = (c.to_u64() << 8) | b[i + 1].to_u64()
+                mask = mask | bloom_bit_for_code(code)
+                i += 2
+            } else {
+                break
+            }
+        } else if c < 0xF0 {
+            if i + 2 < n {
+                let code = (c.to_u64() << 16) | (b[i + 1].to_u64() << 8) | b[i + 2].to_u64()
+                mask = mask | bloom_bit_for_code(code)
+                i += 3
+            } else {
+                break
+            }
+        } else {
+            if i + 3 < n {
+                let raw = (c.to_u64() << 24) | (b[i + 1].to_u64() << 16) | (b[i + 2].to_u64() << 8) | b[i + 3].to_u64()
+                let folded = (raw ^ (raw >> 16)) & 0xFFFF
+                mask = mask | bloom_bit_for_code(folded)
+                i += 4
+            } else {
+                break
             }
         }
     }
+    mask
+}
+
+priv fn is_ascii_or_khmer(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 128 {
+            i += 1
+        } else if i + 2 < b.len && c == 225 && (b[i + 1] == 158 || b[i + 1] == 159) {
+            i += 3
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Fast SIMD-backed subsequence prefilter for ASCII + Khmer (U+1780..U+17FF) queries.
+priv fn subseq_bytes_fast(needle: [u8], hay: [u8]) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < needle.len {
+        let b = needle[i]
+        if b < 128 {
+            let found = std.bytes.find_byte(hay, pos, hay.len, b)
+            if found >= hay.len {
+                return false
+            }
+            pos = found + 1
+            i += 1
+        } else if i + 3 <= needle.len {
+            let found = std.bytes.find(hay, pos, hay.len, needle[i..i + 3])
+            if found >= hay.len {
+                return false
+            }
+            pos = found + 3
+            i += 3
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_line_at(content: str, pos: u64) -> str {
+    if content.is_empty() {
+        return ""
+    }
+    let b: [u8] = content
+    let clamped = if pos < b.len { pos } else { b.len - 1 }
+    let line_start = clamped
+    while line_start > 0 && b[line_start - 1] != 10 {
+        line_start -= 1
+    }
+    let line_end = std.bytes.find_byte(b, clamped, b.len, 10)
+    let safe_start = content.floor_char_boundary(line_start)
+    let safe_end = content.floor_char_boundary(line_end)
+    if safe_end > safe_start {
+        content[safe_start..safe_end].trim()
+    } else {
+        ""
+    }
+}
+
+priv fn make_snippet_at(content: str, content_lo: str, match_pos: u64, has_pos: bool, needle: str, needle_lo: str) -> str {
+    let base = if has_pos {
+        let line = extract_line_at(content, match_pos)
+        if !line.is_empty() {
+            line
+        } else {
+            let start = content.floor_char_boundary(if match_pos > 60 { match_pos - 60 } else { 0 })
+            let end = content.floor_char_boundary(if match_pos + 140 < content.len() { match_pos + 140 } else { content.len() })
+            let mid = content[start..end].trim().replace("\n", " ")
+            if start > 0 { "...$mid..." } else { mid }
+        }
+    } else if !needle_lo.is_empty() {
+        let pos = std.bytes.find(content_lo, 0, content_lo.len(), needle_lo)
+        if pos < content_lo.len() {
+            let line = extract_line_at(content, pos)
+            if !line.is_empty() {
+                line
+            } else {
+                truncate_chars(content.trim().replace("\n", " "), 160)
+            }
+        } else {
+            truncate_chars(content.trim().replace("\n", " "), 160)
+        }
+    } else {
+        truncate_chars(content.trim().replace("\n", " "), 160)
+    }
+
     let clean = truncate_chars(base.replace("\r", ""), 180)
-    if !needle.is_empty() {
+    if !needle.is_empty() && !needle_lo.is_empty() {
         let lo_b = ascii_lower(clean)
-        let lo_n = ascii_lower(needle)
-        if (try { lo_b.find(lo_n)? }) is .Ok(pos) {
-            if pos + needle.len() <= clean.len() {
-                let s = clean.floor_char_boundary(pos)
-                let e = clean.floor_char_boundary(pos + needle.len())
-                if e > s {
-                    return "${clean[0..s]}[${clean[s..e]}]${clean[e..clean.len()]}"
-                }
+        let pos = std.bytes.find(lo_b, 0, lo_b.len(), needle_lo)
+        if pos < lo_b.len() && pos + needle.len() <= clean.len() {
+            let s = clean.floor_char_boundary(pos)
+            let e = clean.floor_char_boundary(pos + needle.len())
+            if e > s {
+                return "${clean[0..s]}[${clean[s..e]}]${clean[e..clean.len()]}"
             }
         }
     }
     clean
 }
 
-priv fn score_doc(
-    mut matcher: fuzzy.Matcher,
-    doc: IndexedRow,
-    query: str,
-    q_lower: str,
-    tokens: [str],
-) -> Option<(i64, str)> {
-    if q_lower.is_empty() {
-        let snip = make_snippet(doc.content, "", "")
-        return .Some((1, snip))
+@derive(Copy)
+priv struct SearchCand {
+    pub score: i64
+    pub mtime_ns: i64
+    pub doc_idx: u64
+    pub match_pos: u64
+    pub has_pos: bool
+    pub highlight_tok_idx: i64
+}
+
+pub fn build_search_index(move docs: Vec<IndexedRow>) -> SearchIndex {
+    let n = docs.len()
+    let names_lower: Vec<str> = Vec.with_capacity(n)
+    let texts_lower: Vec<str> = Vec.with_capacity(n)
+    let name_masks: Vec<u64> = Vec.with_capacity(n)
+    let doc_masks: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nl = ascii_lower(docs[i].name)
+        let tl = ascii_lower(docs[i].content)
+        let nmask = compute_bloom_mask(nl)
+        let dmask = nmask | compute_bloom_mask(tl)
+        names_lower.push(move nl)
+        texts_lower.push(move tl)
+        name_masks.push(nmask)
+        doc_masks.push(dmask)
     }
-
-    let name_lower = ascii_lower(doc.name)
-    let score: i64 = 0
-    let matched_any = false
-    let best_line = ""
-    let highlight_needle = query.clone()
-
-    // 1. Exact UTF-8 substring on filename & stem
-    if name_lower.contains(q_lower) {
-        score += 12000
-        matched_any = true
+    SearchIndex {
+        docs,
+        names_lower,
+        texts_lower,
+        name_masks,
+        doc_masks,
+        matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart),
     }
-
-    // 2. Fuzzy match on filename/stem using Blood's fuzzy.Matcher
-    if matcher.score_only(query, doc.name) is .Some(fs) {
-        score += fs * 4 + 500
-        matched_any = true
-    }
-
-    // 3. Direct UTF-8 substring & multi-token scoring across lines (Khmer-friendly!)
-    let lines = doc.content.lines()
-    let best_line_score: i64 = -1
-    let full_hits: i64 = 0
-
-    for i in 0..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() {
-            continue
-        }
-        let line_lo = ascii_lower(line)
-        let lscore: i64 = 0
-
-        if line_lo.contains(q_lower) {
-            lscore += 10000
-            full_hits += 1
-            matched_any = true
-        }
-
-        let tok_hits: i64 = 0
-        for t in 0..tokens.len() {
-            if line_lo.contains(tokens[t]) {
-                tok_hits += 1
-                lscore += 2000
-                if highlight_needle == query && !tokens[t].is_empty() && !line_lo.contains(q_lower) {
-                    highlight_needle = tokens[t].clone()
-                }
-            }
-        }
-        if tok_hits == tokens.len().to_i64() && tokens.len() > 1 {
-            lscore += 4000
-            matched_any = true
-        } else if tok_hits > 0 {
-            matched_any = true
-        }
-
-        // Also check fuzzy.Matcher on short/medium lines when ASCII/mixed
-        if lscore == 0 && line.len() <= 320 {
-            if matcher.score_only(query, line) is .Some(ls) {
-                if ls > 20 {
-                    lscore += ls * 2
-                    matched_any = true
-                }
-            }
-        }
-
-        if lscore > best_line_score {
-            best_line_score = lscore
-            best_line = line
-        }
-    }
-
-    if best_line_score > 0 {
-        score += best_line_score + full_hits * 200
-    }
-
-    // Prefer recap slightly over raw transcript when scores tie closely
-    if matched_any && doc.kind == "recap" {
-        score += 150
-    }
-
-    if !matched_any || score <= 0 {
-        return .None
-    }
-
-    let snip = make_snippet(doc.content, best_line, highlight_needle)
-    .Some((score, snip))
 }
 
 pub fn load_indexed_docs(mut db: bsqlite.Database, dir_filter: Option<str>) -> Vec<IndexedRow> needs { std.sys.Fs } fails { TapeError } {
@@ -484,33 +568,198 @@ pub fn load_indexed_docs(mut db: bsqlite.Database, dir_filter: Option<str>) -> V
     out
 }
 
-pub fn search_docs_in_memory(
-    docs: [IndexedRow],
+pub fn load_search_index(mut db: bsqlite.Database, dir_filter: Option<str>) -> SearchIndex needs { std.sys.Fs } fails { TapeError } {
+    let docs = load_indexed_docs(mut db, dir_filter)?
+    build_search_index(move docs)
+}
+
+pub fn search_index_query(
+    mut idx: SearchIndex,
     query: str,
     limit: u64,
 ) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    if idx.docs.is_empty() {
+        return hits
+    }
     let q_trim = query.trim()
     let q_lower = ascii_lower(q_trim)
-    let tokens = split_query_tokens(q_lower)
-    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
-
-    let hits: Vec<SearchHit> = []
-    for i in 0..docs.len() {
-        if score_doc(mut matcher, docs[i], q_trim, q_lower, tokens) is .Some((sc, snip)) {
+    if q_lower.is_empty() {
+        let out_len = if limit > 0 && idx.docs.len() > limit { limit } else { idx.docs.len() }
+        for i in 0..out_len {
+            let d = idx.docs[i]
             hits.push(SearchHit {
-                path: docs[i].path.clone(),
-                name: docs[i].name.clone(),
-                stem: docs[i].stem.clone(),
-                kind: docs[i].kind.clone(),
-                mtime_ns: docs[i].mtime_ns,
-                size_bytes: docs[i].size_bytes,
-                score: sc,
-                snippet: snip,
+                path: d.path.clone(),
+                name: d.name.clone(),
+                stem: d.stem.clone(),
+                kind: d.kind.clone(),
+                mtime_ns: d.mtime_ns,
+                size_bytes: d.size_bytes,
+                score: 1,
+                snippet: make_snippet_at(d.content, idx.texts_lower[i], 0, false, "", ""),
+            })
+        }
+        return hits
+    }
+
+    let tokens = split_query_tokens(q_lower)
+    let multi_tok = tokens.len() > 1
+    let q_mask = compute_bloom_mask(q_lower)
+    let tok_masks: Vec<u64> = Vec.with_capacity(tokens.len())
+    for t in 0..tokens.len() {
+        tok_masks.push(compute_bloom_mask(tokens[t]))
+    }
+
+    let fold = fuzzy.fold_of(fuzzy.CaseMode.Smart, q_trim)
+    let simple_bytes = is_ascii_or_khmer(q_trim)
+    let use_fold = fold is .Fold
+    let cands: Vec<SearchCand> = []
+
+    for i in 0..idx.docs.len() {
+        // 1. 1-instruction 64-bit bloom mask rejection
+        let doc_mask = idx.doc_masks[i]
+        if !multi_tok {
+            if (doc_mask & q_mask) != q_mask {
+                continue
+            }
+        } else {
+            let any_tok_mask = for t in 0..tok_masks.len() {
+                if (doc_mask & tok_masks[t]) == tok_masks[t] {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_tok_mask {
+                continue
+            }
+        }
+
+        let doc = idx.docs[i]
+        let name_lo = idx.names_lower[i]
+        let text_lo = idx.texts_lower[i]
+        let score: i64 = 0
+        let matched_any = false
+        let match_pos: u64 = 0
+        let has_pos = false
+        let highlight_tok_idx: i64 = -1
+
+        // 2 & 3. Filename substring + bloom-guarded fuzzy.Matcher
+        if (idx.name_masks[i] & q_mask) == q_mask {
+            if std.bytes.find(name_lo, 0, name_lo.len(), q_lower) < name_lo.len() {
+                score += 12000
+                matched_any = true
+            }
+            if idx.matcher.score_only_folded(q_trim, doc.name, fold) is .Some(fs) {
+                score += fs * 4 + 500
+                matched_any = true
+            }
+        }
+
+        // 4. SIMD std.bytes.find substring match on precomputed lowercased content
+        let tlen = text_lo.len()
+        let first_pos = std.bytes.find(text_lo, 0, tlen, q_lower)
+        if first_pos < tlen {
+            matched_any = true
+            match_pos = first_pos
+            has_pos = true
+            let full_hits: i64 = 1
+            let scan_pos = first_pos + q_lower.len()
+            while full_hits < 8 && scan_pos < tlen {
+                let np = std.bytes.find(text_lo, scan_pos, tlen, q_lower)
+                if np >= tlen {
+                    break
+                }
+                full_hits += 1
+                scan_pos = np + q_lower.len()
+            }
+            score += 10000 + full_hits * 200
+        }
+
+        // 5. Multi-token SIMD matching
+        if multi_tok {
+            let tok_hits: i64 = 0
+            for t in 0..tokens.len() {
+                let tok = tokens[t]
+                if tok.is_empty() {
+                    continue
+                }
+                let tp = std.bytes.find(text_lo, 0, tlen, tok)
+                if tp < tlen {
+                    tok_hits += 1
+                    score += 2000
+                    if !has_pos {
+                        match_pos = tp
+                        has_pos = true
+                    }
+                    if highlight_tok_idx < 0 && first_pos >= tlen {
+                        highlight_tok_idx = t.to_i64()
+                    }
+                }
+            }
+            if tok_hits == tokens.len().to_i64() {
+                score += 4000
+                matched_any = true
+            } else if tok_hits > 0 {
+                matched_any = true
+            }
+        }
+
+        // 6. Prefiltered line-level fuzzy fallback only when no exact/token hit occurred
+        if !matched_any {
+            let cand_ok = if !simple_bytes {
+                true
+            } else if use_fold {
+                subseq_bytes_fast(q_lower, text_lo)
+            } else {
+                subseq_bytes_fast(q_trim, doc.content)
+            }
+            if cand_ok {
+                let raw_b: [u8] = doc.content
+                let lstart: u64 = 0
+                let best_ls: i64 = 0
+                while lstart < raw_b.len {
+                    let lend = std.bytes.find_byte(raw_b, lstart, raw_b.len, 10)
+                    let line_len = lend - lstart
+                    if line_len > 0 && line_len <= 320 {
+                        let line_slice = doc.content[lstart..lend]
+                        if idx.matcher.score_only_folded(q_trim, line_slice, fold) is .Some(ls) {
+                            if ls > 20 && ls > best_ls {
+                                best_ls = ls
+                                match_pos = lstart
+                                has_pos = true
+                                matched_any = true
+                            }
+                        }
+                    }
+                    if lend >= raw_b.len {
+                        break
+                    }
+                    lstart = lend + 1
+                }
+                if best_ls > 0 {
+                    score += best_ls * 2
+                }
+            }
+        }
+
+        if matched_any && doc.kind == "recap" {
+            score += 150
+        }
+
+        if matched_any && score > 0 {
+            cands.push(SearchCand {
+                score,
+                mtime_ns: doc.mtime_ns,
+                doc_idx: i,
+                match_pos,
+                has_pos,
+                highlight_tok_idx,
             })
         }
     }
 
-    hits.sort_by(|a, b| {
+    cands.sort_by(|a, b| {
         if a.score > b.score {
             Ordering.Less
         } else if a.score < b.score {
@@ -524,10 +773,46 @@ pub fn search_docs_in_memory(
         }
     })
 
-    if limit > 0 && hits.len() > limit {
-        return hits.slice(0, limit)
+    let out_len = if limit > 0 && cands.len() > limit { limit } else { cands.len() }
+    for i in 0..out_len {
+        let c = cands[i]
+        let d = idx.docs[c.doc_idx]
+        let needle = if c.highlight_tok_idx >= 0 {
+            tokens[c.highlight_tok_idx.to_u64()]
+        } else {
+            q_trim
+        }
+        let needle_lo = if c.highlight_tok_idx >= 0 {
+            tokens[c.highlight_tok_idx.to_u64()]
+        } else {
+            q_lower
+        }
+        let snip = make_snippet_at(d.content, idx.texts_lower[c.doc_idx], c.match_pos, c.has_pos, needle, needle_lo)
+        hits.push(SearchHit {
+            path: d.path.clone(),
+            name: d.name.clone(),
+            stem: d.stem.clone(),
+            kind: d.kind.clone(),
+            mtime_ns: d.mtime_ns,
+            size_bytes: d.size_bytes,
+            score: c.score,
+            snippet: snip,
+        })
     }
     hits
+}
+
+pub fn search_docs_in_memory(
+    docs: [IndexedRow],
+    query: str,
+    limit: u64,
+) -> Vec<SearchHit> {
+    let owned: Vec<IndexedRow> = Vec.with_capacity(docs.len)
+    for i in 0..docs.len {
+        owned.push(docs[i].clone())
+    }
+    let idx = build_search_index(move owned)
+    search_index_query(mut idx, query, limit)
 }
 
 pub fn search_docs(
@@ -536,18 +821,15 @@ pub fn search_docs(
     query: str,
     limit: u64,
 ) -> Vec<SearchHit> needs { std.sys.Fs } fails { TapeError } {
-    let docs = load_indexed_docs(mut db, dir_filter)?
-    search_docs_in_memory(docs, query, limit)
+    let idx = load_search_index(mut db, dir_filter)?
+    search_index_query(mut idx, query, limit)
 }
 
-pub fn list_tapes(
-    mut db: bsqlite.Database,
+pub fn list_tapes_from_docs(
     tape_dir: str,
+    docs: [IndexedRow],
     limit: u64,
-) -> Vec<TapeSummary> needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
-    let _ = sync_index(mut db, tape_dir)?
-    let docs = load_indexed_docs(mut db, .Some(tape_dir.clone()))?
-
+) -> Vec<TapeSummary> needs { std.sys.Fs } fails { TapeError } {
     let by_stem: Map<str, TapeSummary> = Map.new()
 
     let entries = try { std.sys.Fs.list(tape_dir)? } catch {
@@ -579,7 +861,7 @@ pub fn list_tapes(
         }
     }
 
-    for i in 0..docs.len() {
+    for i in 0..docs.len {
         let d = docs[i]
         let cur = match by_stem.get_cloned(d.stem) {
             .Some(s) => s
@@ -633,24 +915,30 @@ pub fn list_tapes(
     list
 }
 
-pub fn read_tape(
+pub fn list_tapes(
     mut db: bsqlite.Database,
     tape_dir: str,
-    name: str,
-    kind_pref: str,
-) -> TapeContent needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    limit: u64,
+) -> Vec<TapeSummary> needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
     let _ = sync_index(mut db, tape_dir)?
     let docs = load_indexed_docs(mut db, .Some(tape_dir.clone()))?
+    list_tapes_from_docs(tape_dir, docs, limit)?
+}
+
+pub fn read_tape_from_docs(
+    docs: [IndexedRow],
+    name: str,
+    kind_pref: str,
+) -> TapeContent fails { TapeError } {
     let target = name.trim()
     let target_lo = ascii_lower(target)
     let want_kind = ascii_lower(kind_pref.trim())
 
-    // Pass 1: exact stem or exact filename match
     let best_idx: Option<u64> = .None
     let best_score: i64 = -1
     let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
 
-    for i in 0..docs.len() {
+    for i in 0..docs.len {
         let d = docs[i]
         let stem_lo = ascii_lower(d.stem)
         let name_lo = ascii_lower(d.name)
@@ -687,4 +975,15 @@ pub fn read_tape(
         path: found.path.clone(),
         content: found.content.clone(),
     }
+}
+
+pub fn read_tape(
+    mut db: bsqlite.Database,
+    tape_dir: str,
+    name: str,
+    kind_pref: str,
+) -> TapeContent needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    let _ = sync_index(mut db, tape_dir)?
+    let docs = load_indexed_docs(mut db, .Some(tape_dir.clone()))?
+    read_tape_from_docs(docs, name, kind_pref)?
 }

@@ -223,6 +223,19 @@ pub fn gemini_generate_recap(
     fail TapeError { message: last_err }
 }
 
+priv fn extract_ok_text(gemini_key: str, res: view Result<http.ClientResponse, http.ClientError>) -> Option<str> {
+    match res {
+        .Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+            let txt_opt: Option<str> = try { resp.text()? }
+            match txt_opt {
+                .Some(body) => try { extract_gemini_text(gemini_key, body)? }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
 priv fn transcribe_chunks_batch(
     cfg: TapeConfig,
     wav_bytes: [u8],
@@ -230,28 +243,40 @@ priv fn transcribe_chunks_batch(
     starts: Vec<u64>,
     lens: Vec<u64>,
 ) -> Vec<str> needs { http.Client } fails { TapeError } {
-    let reqs: Vec<http.ClientRequest> = []
-    for i in 0..starts.len() {
+    let n = starts.len()
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(n)
+    for i in 0..n {
         let payload = build_pcm_slice_payload_bytes(wav_bytes, info, starts[i], lens[i], cfg.thinking_level)
         let req = make_gemini_req(cfg.gemini_key, cfg.stt_model, move payload)?
         reqs.push(move req)
     }
     let results = http.Client.execute_all(reqs, 8)
-    let pieces: Vec<str> = []
-    for i in 0..results.len() {
-        let text_opt: Option<str> = match results[i] {
-            .Ok(resp) if resp.status >= 200 && resp.status < 300 => {
-                let txt_opt: Option<str> = try { resp.text()? }
-                match txt_opt {
-                    .Some(body) => try { extract_gemini_text(cfg.gemini_key, body)? }
-                    .None => .None
-                }
-            }
-            _ => .None
-        }
-        match text_opt {
+    let pieces: Vec<str> = Vec.with_capacity(n)
+    let retry_indices: Vec<u64> = []
+    for i in 0..n {
+        match extract_ok_text(cfg.gemini_key, results[i]) {
             .Some(t) => pieces.push(move t)
-            .None => fail TapeError { message: "chunk $i transcription failed" }
+            .None => {
+                pieces.push("")
+                retry_indices.push(i)
+            }
+        }
+    }
+    if !retry_indices.is_empty() {
+        let retry_reqs: Vec<http.ClientRequest> = Vec.with_capacity(retry_indices.len())
+        for r in 0..retry_indices.len() {
+            let idx = retry_indices[r]
+            let payload = build_pcm_slice_payload_bytes(wav_bytes, info, starts[idx], lens[idx], cfg.thinking_level)
+            let req = make_gemini_req(cfg.gemini_key, cfg.stt_model, move payload)?
+            retry_reqs.push(move req)
+        }
+        let retry_results = http.Client.execute_all(retry_reqs, 8)
+        for r in 0..retry_indices.len() {
+            let idx = retry_indices[r]
+            match extract_ok_text(cfg.gemini_key, retry_results[r]) {
+                .Some(t) => pieces[idx] = move t
+                .None => fail TapeError { message: "chunk $idx transcription failed" }
+            }
         }
     }
     pieces
@@ -266,12 +291,13 @@ pub fn transcribe_media_bytes(
         fail TapeError { message: "GEMINI_API_KEY is not set (env or ~/.config/sttkhmerbot/.env)" }
     }
 
-    // Fast path: direct pass-through for native audio <= 12 MiB
+    // Fast path: direct pass-through for short native audio <= 2 MiB (zero ffmpeg).
+    // Longer recordings decode to 16 kHz mono WAV and use 2-pass VAD + 8-way parallel STT.
+    let mime_opt: Option<str> = match sniff_direct_audio_mime(raw) {
+        .Some(m) => .Some(m)
+        .None => mime_from_filename(filename)
+    }
     if raw.len() <= DIRECT_MAX_BYTES {
-        let mime_opt: Option<str> = match sniff_direct_audio_mime(raw) {
-            .Some(m) => .Some(m)
-            .None => mime_from_filename(filename)
-        }
         if mime_opt is .Some(mime) {
             let payload = build_stt_payload_bytes(raw, mime, cfg.thinking_level)
             let res = try { gemini_call_bytes(cfg, cfg.stt_model, move payload)? }
@@ -287,8 +313,13 @@ pub fn transcribe_media_bytes(
         .None => {
             let (pid, nonce) = std.sys.Fs.temp_seed("tape-blood")
             let work_dir = "/tmp/tape-blood-$pid-$nonce"
-            try { std.sys.Fs.make_dir_all(work_dir)? } catch {
-                _ => fail TapeError { message: "failed creating temporary audio dir" }
+            let mk = try { std.sys.Fs.make_dir_all(work_dir)? }
+            if mk is .Err(_) {
+                if raw.len() <= DIRECT_FALLBACK_MAX_BYTES && mime_opt is .Some(mime) {
+                    let payload = build_stt_payload_bytes(raw, mime, cfg.thinking_level)
+                    return gemini_call_bytes(cfg, cfg.stt_model, move payload)?
+                }
+                fail TapeError { message: "failed creating temporary audio dir" }
             }
             defer {
                 if (try { std.sys.Fs.remove_tree(work_dir)? }) is .Err(_) { () }
@@ -299,7 +330,14 @@ pub fn transcribe_media_bytes(
             if wr is .Err(_) {
                 fail TapeError { message: "failed writing temporary audio file" }
             }
-            convert_to_wav16k(cfg.ffmpeg, in_path, wav_path)?
+            let conv = try { convert_to_wav16k(cfg.ffmpeg, in_path, wav_path)? }
+            if conv is .Err(err) {
+                if raw.len() <= DIRECT_FALLBACK_MAX_BYTES && mime_opt is .Some(mime) {
+                    let payload = build_stt_payload_bytes(raw, mime, cfg.thinking_level)
+                    return gemini_call_bytes(cfg, cfg.stt_model, move payload)?
+                }
+                fail err
+            }
             try { std.sys.Fs.read(wav_path)? } catch {
                 _ => fail TapeError { message: "failed reading converted WAV" }
             }

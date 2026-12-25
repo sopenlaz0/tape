@@ -119,9 +119,73 @@ priv fn format_tape_list_json(items: [TapeSummary], tz_offset_hours: i64) -> str
     out.to_str() ?? "[]"
 }
 
-pub fn handle_mcp_line(
+pub struct McpCache {
+    pub search_idx: SearchIndex
+    pub font_cache: PdfFontCache
+    pub tape_dir_mtime_ns: i64
+    pub idx_loaded: bool
+    pub font_loaded: bool
+}
+
+pub fn new_mcp_cache() -> McpCache {
+    McpCache {
+        search_idx: build_search_index([]),
+        font_cache: empty_pdf_font_cache(),
+        tape_dir_mtime_ns: -1,
+        idx_loaded: false,
+        font_loaded: false,
+    }
+}
+
+priv fn is_mcp_index_fresh(tape_dir: str, cache: view McpCache) -> bool needs { std.sys.Fs } {
+    if !cache.idx_loaded {
+        return false
+    }
+    let dir_st_res = try { std.sys.Fs.stat(tape_dir)? }
+    let .Ok(dir_st) = dir_st_res else { return false }
+    if dir_st.modified.ns != cache.tape_dir_mtime_ns {
+        return false
+    }
+    for i in 0..cache.search_idx.docs.len() {
+        let d = cache.search_idx.docs[i]
+        let st_res = try { std.sys.Fs.stat(d.path)? }
+        let .Ok(st) = st_res else { return false }
+        if st.modified.ns != d.mtime_ns || st.len.to_i64() != d.size_bytes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_mcp_index_fresh(
     cfg: TapeConfig,
     mut db: bsqlite.Database,
+    mut cache: McpCache,
+) needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    if is_mcp_index_fresh(cfg.tape_dir, cache) {
+        return
+    }
+    let _ = sync_index(mut db, cfg.tape_dir)?
+    cache.search_idx = load_search_index(mut db, .Some(cfg.tape_dir.clone()))?
+    let dir_st_res = try { std.sys.Fs.stat(cfg.tape_dir)? }
+    cache.tape_dir_mtime_ns = match dir_st_res {
+        .Ok(st) => st.modified.ns
+        .Err(_) => -1
+    }
+    cache.idx_loaded = true
+}
+
+priv fn ensure_mcp_font_loaded(mut cache: McpCache) needs { std.sys.Fs } {
+    if !cache.font_loaded {
+        cache.font_cache = load_pdf_font_cache()
+        cache.font_loaded = true
+    }
+}
+
+pub fn handle_mcp_line_cached(
+    cfg: TapeConfig,
+    mut db: bsqlite.Database,
+    mut cache: McpCache,
     line: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let trimmed = line.trim()
@@ -179,19 +243,20 @@ pub fn handle_mcp_line(
         if tool_name == "search_tapes" {
             let query = arg_str(args_opt, "query")
             let limit = arg_u64(args_opt, "limit", 10)
-            let sync_res = try { sync_index(mut db, cfg.tape_dir)? }
-            if sync_res is .Err(e) {
+            let fresh_res = try { ensure_mcp_index_fresh(cfg, mut db, mut cache)? }
+            if fresh_res is .Err(e) {
                 return .Some(mcp_tool_text_result(id_json, e.message, true))
             }
-            let res = try { search_docs(mut db, .Some(cfg.tape_dir.clone()), query, limit)? }
-            return match res {
-                .Ok(hits) => .Some(mcp_tool_text_result(id_json, format_search_hits_json(hits, cfg.tz_offset_hours), false))
-                .Err(e) => .Some(mcp_tool_text_result(id_json, e.message, true))
-            }
+            let hits = search_index_query(mut cache.search_idx, query, limit)
+            return .Some(mcp_tool_text_result(id_json, format_search_hits_json(hits, cfg.tz_offset_hours), false))
         }
         if tool_name == "list_tapes" {
             let limit = arg_u64(args_opt, "limit", 20)
-            let res = try { list_tapes(mut db, cfg.tape_dir, limit)? }
+            let fresh_res = try { ensure_mcp_index_fresh(cfg, mut db, mut cache)? }
+            if fresh_res is .Err(e) {
+                return .Some(mcp_tool_text_result(id_json, e.message, true))
+            }
+            let res = try { list_tapes_from_docs(cfg.tape_dir, cache.search_idx.docs, limit)? }
             return match res {
                 .Ok(items) => .Some(mcp_tool_text_result(id_json, format_tape_list_json(items, cfg.tz_offset_hours), false))
                 .Err(e) => .Some(mcp_tool_text_result(id_json, e.message, true))
@@ -203,7 +268,11 @@ pub fn handle_mcp_line(
                 return .Some(mcp_tool_text_result(id_json, "missing required argument: name", true))
             }
             let kind = arg_str(args_opt, "kind")
-            let res = try { read_tape(mut db, cfg.tape_dir, name, kind)? }
+            let fresh_res = try { ensure_mcp_index_fresh(cfg, mut db, mut cache)? }
+            if fresh_res is .Err(e) {
+                return .Some(mcp_tool_text_result(id_json, e.message, true))
+            }
+            let res = try { read_tape_from_docs(cache.search_idx.docs, name, kind)? }
             return match res {
                 .Ok(tc) => {
                     let out = std.bytes.Bytes.with_capacity(tc.content.len() + 128)
@@ -228,7 +297,11 @@ pub fn handle_mcp_line(
             }
             let out_arg = arg_str(args_opt, "output_path")
             let output_path = if out_arg.trim().is_empty() { default_pdf_path(input_path) } else { out_arg }
-            let res = try { export_markdown_file_to_pdf(input_path, output_path)? }
+            ensure_mcp_font_loaded(mut cache)
+            let res = match cache.font_cache.font {
+                .Some(f) => try { export_markdown_file_to_pdf_cached(input_path, output_path, .Some(f))? }
+                .None => try { export_markdown_file_to_pdf_cached(input_path, output_path, .None)? }
+            }
             return match res {
                 .Ok(sz) => {
                     let out = std.bytes.Bytes.with_capacity(128)
@@ -250,7 +323,9 @@ pub fn handle_mcp_line(
 
 pub fn run_mcp_server(cfg: TapeConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TapeError } {
     let db = open_index_db(cfg.db_path)?
-    if (try { sync_index(mut db, cfg.tape_dir)? }) is .Err(e) {
+    let cache = new_mcp_cache()
+    ensure_mcp_font_loaded(mut cache)
+    if (try { ensure_mcp_index_fresh(cfg, mut db, mut cache)? }) is .Err(e) {
         std.sys.Stdio.eprintln("tape-blood mcp sync warning: ${e.message}")
     }
 
@@ -262,7 +337,7 @@ pub fn run_mcp_server(cfg: TapeConfig) needs { std.sys.Fs, std.sys.Clock, std.sy
             std.io.TooLong { .. } => continue
         }
         let .Some(line) = line_opt else { break }
-        if handle_mcp_line(cfg, mut db, line) is .Some(resp) {
+        if handle_mcp_line_cached(cfg, mut db, mut cache, line) is .Some(resp) {
             let wr = try {
                 std.sys.Stdio.write_out("$resp\n")?
             }

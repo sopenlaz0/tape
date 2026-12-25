@@ -61,6 +61,7 @@ priv fn run_bench() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let idx_us: u64 = 0
     let reidx_us: u64 = 0
     let search_us: u64 = 0
+    let search_bloom_us: u64 = 0
     let search_hits: u64 = 0
     match db_res {
         .Ok(db) => {
@@ -70,51 +71,93 @@ priv fn run_bench() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
             if (try { sync_index(mut db, bench_dir)? }) is .Ok(st2) {
                 reidx_us = st2.elapsed_us
             }
-            let docs_res = try { load_indexed_docs(mut db, .Some(bench_dir.clone()))? }
-            if docs_res is .Ok(docs) {
+            let sidx_res = try { load_search_index(mut db, .Some(bench_dir.clone()))? }
+            if sidx_res is .Ok(sidx) {
                 let ts0 = std.sys.Clock.now()
                 for _ in 0..100 {
-                    let h1 = search_docs_in_memory(docs, "Sakura Accounting", 5)
-                    let h2 = search_docs_in_memory(docs, "ប្រព័ន្ធ", 5)
+                    let h1 = search_index_query(mut sidx, "Sakura Accounting", 5)
+                    let h2 = search_index_query(mut sidx, "ប្រព័ន្ធ", 5)
                     search_hits += h1.len() + h2.len()
                 }
                 search_us = (std.sys.Clock.now() - ts0) / 1000
+
+                let tb0 = std.sys.Clock.now()
+                for _ in 0..100 {
+                    let m1 = search_index_query(mut sidx, "zqxwkv_nomatch", 5)
+                    let m2 = search_index_query(mut sidx, "កខគឃង_គ្មាន", 5)
+                    search_hits += m1.len() + m2.len()
+                }
+                search_bloom_us = (std.sys.Clock.now() - tb0) / 1000
             }
             bsqlite.Database.close(move db)
         }
         .Err(_) => ()
     }
 
-    // 4. Pure-Blood MD -> PDF export benchmark (preload font once, measure both cached & full)
-    let font_opt = load_system_khmer_font()
+    // 4. Pure-Blood MD -> PDF export benchmark (cold load+render vs cached PdfFontCache vs fallback)
+    let tc_pdf0 = std.sys.Clock.now()
+    let font_cache = load_pdf_font_cache()
+    let cold_pdf = markdown_to_pdf_with_cache("Weekly Engineering Sync", md_sample, font_cache)
+    let dt_pdf_cold_us = (std.sys.Clock.now() - tc_pdf0) / 1000
+
     let tp0 = std.sys.Clock.now()
     let pdf_bytes_acc: u64 = 0
     for _ in 0..20 {
-        let pdf = markdown_to_pdf_with_font("Weekly Engineering Sync", md_sample, font_opt)
+        let pdf = markdown_to_pdf_with_cache("Weekly Engineering Sync", md_sample, font_cache)
         pdf_bytes_acc += pdf.len()
     }
     let dt_pdf_us = (std.sys.Clock.now() - tp0) / 1000
 
     let tp1 = std.sys.Clock.now()
-    let pdf_fallback = markdown_to_pdf_with_font("Weekly Engineering Sync", md_sample, .None)
+    let pdf_fallback = markdown_to_pdf_cached("Weekly Engineering Sync", md_sample, .None)
     let dt_pdf_fb_us = (std.sys.Clock.now() - tp1) / 1000
+
+    // 5. 2-pass coarse-to-fine integer VAD silence split benchmark (10s 16kHz PCM)
+    let vad_info = PcmWavInfo {
+        sample_rate: 16000,
+        channels: 1,
+        bits_per_sample: 16,
+        byte_rate: 32000,
+        block_align: 2,
+        data_offset: 44,
+        data_len: 320000,
+    }
+    let vad_b = std.bytes.Bytes.with_capacity(44 + 320000)
+    write_pcm_wav_header(mut vad_b, vad_info, 320000)
+    for i in 0..320000 {
+        let b: u8 = if i >= 150000 && i < 166000 { 0 } else { ((i * 17) % 120 + 20).to_u8() }
+        vad_b.push_byte(b)
+    }
+    let vad_wav = std.bytes.Bytes.into_vec(move vad_b)
+    let tv0 = std.sys.Clock.now()
+    let vad_acc: u64 = 0
+    for _ in 0..50 {
+        vad_acc += find_silence_split(vad_wav, vad_info, 160000, 160000)
+    }
+    let dt_vad_us = (std.sys.Clock.now() - tv0) / 1000
 
     let blake_ms = dt_blake_us.to_f64() / 1000.0
     let b64_ms = dt_b64_us.to_f64() / 1000.0
     let idx_ms = idx_us.to_f64() / 1000.0
     let reidx_ms = reidx_us.to_f64() / 1000.0
     let search_per_q_us = search_us / 200
-    let pdf_per_doc_ms = (dt_pdf_us.to_f64() / 20.0) / 1000.0
-    let pdf_fb_ms = dt_pdf_fb_us.to_f64() / 1000.0
+    let search_bloom_per_q_us = search_bloom_us / 200
+    let pdf_cold_ms = dt_pdf_cold_us.to_f64() / 1000.0
+    let pdf_per_doc_us = dt_pdf_us.to_f64() / 20.0
+    let pdf_fb_us = dt_pdf_fb_us
+    let vad_per_split_us = dt_vad_us / 50
 
     write_stdout("tape-blood benchmark ($VERSION):\n")
     write_stdout("  blake3 64 MiB (500 x 128 KiB):       ${blake_ms} ms (check=$h_acc)\n")
     write_stdout("  base64 payload 25.6 MiB (200 x 128K): ${b64_ms} ms (bytes=$b_acc)\n")
     write_stdout("  bsqlite cold index (40 files):        ${idx_ms} ms\n")
     write_stdout("  bsqlite incremental skip (40 files):  ${reidx_ms} ms\n")
-    write_stdout("  fuzzy+Khmer search (200 queries):     ${search_per_q_us} us/query (hits=$search_hits)\n")
-    write_stdout("  md->pdf (Khmer TTF CIDFont, avg/doc): ${pdf_per_doc_ms} ms (total_bytes=$pdf_bytes_acc)\n")
-    write_stdout("  md->pdf (Helvetica Type1 fallback):   ${pdf_fb_ms} ms (bytes=${pdf_fallback.len()})\n")
+    write_stdout("  SearchIndex match (200 queries):      ${search_per_q_us} us/query (hits=$search_hits)\n")
+    write_stdout("  SearchIndex bloom-skip (200 queries): ${search_bloom_per_q_us} us/query\n")
+    write_stdout("  md->pdf cold (load+cache+render):     ${pdf_cold_ms} ms (bytes=${cold_pdf.len()})\n")
+    write_stdout("  md->pdf cached Khmer TTF (avg/doc):   ${pdf_per_doc_us} us/doc (total_bytes=$pdf_bytes_acc)\n")
+    write_stdout("  md->pdf (Helvetica Type1 fallback):   ${pdf_fb_us} us/doc (bytes=${pdf_fallback.len()})\n")
+    write_stdout("  2-pass integer VAD 10s PCM split:     ${vad_per_split_us} us/split (check=$vad_acc)\n")
     0
 }
 

@@ -34,6 +34,26 @@ pub struct TtfFont {
     pub segs: Vec<CmapSeg>
 }
 
+/// Pre-parsed and pre-compressed TrueType font cache for zero-I/O, O(1) PDF generation.
+pub struct CachedPdfFont {
+    pub units_per_em: i64
+    pub ascent_1000: i64
+    pub descent_1000: i64
+    pub xmin_1000: i64
+    pub ymin_1000: i64
+    pub xmax_1000: i64
+    pub ymax_1000: i64
+    pub num_glyphs: u16
+    pub raw_len: u64
+    pub compressed_ttf: Vec<u8>
+    pub widths_1000: Vec<i64>
+    pub bmp_gid: Vec<u16>
+}
+
+pub struct PdfFontCache {
+    pub font: Option<CachedPdfFont>
+}
+
 @derive(Copy)
 priv enum PdfItemKind {
     Heading1
@@ -224,43 +244,117 @@ pub fn load_system_khmer_font() -> Option<TtfFont> needs { std.sys.Fs } {
     parse_ttf_font(move raw)
 }
 
-priv fn ttf_lookup_gid(font: TtfFont, cp: u32) -> u16 {
-    if cp > 0xFFFF {
-        return 0
-    }
-    let c = cp.to_u16()
+pub fn cached_font_from_ttf(font: TtfFont) -> CachedPdfFont {
+    let bmp_gid = Vec.filled(65536, 0u16)
     for i in 0..font.segs.len() {
         let s = font.segs[i]
-        if c >= s.start_code && c <= s.end_code {
-            if s.id_range_off == 0 {
-                let g = (c.to_i32() + s.id_delta) % 65536
+        if s.start_code > s.end_code || s.start_code == 0xFFFF {
+            continue
+        }
+        let cp = s.start_code.to_u32()
+        let end_cp = s.end_code.to_u32()
+        while cp <= end_cp {
+            let gid: u16 = if s.id_range_off == 0 {
+                let g = (cp.to_i32() + s.id_delta) % 65536
                 let gu = if g < 0 { g + 65536 } else { g }
-                return gu.to_u16()
-            }
-            let pos = s.slot_offset + s.id_range_off.to_u64() + (c - s.start_code).to_u64() * 2
-            if pos + 2 <= font.raw.len() {
-                let raw_g = be_u16(font.raw, pos)
-                if raw_g == 0 {
-                    return 0
+                gu.to_u16()
+            } else {
+                let pos = s.slot_offset + s.id_range_off.to_u64() + (cp - s.start_code.to_u32()).to_u64() * 2
+                if pos + 2 <= font.raw.len() {
+                    let raw_g = be_u16(font.raw, pos)
+                    if raw_g == 0 {
+                        0
+                    } else {
+                        let g = (raw_g.to_i32() + s.id_delta) % 65536
+                        let gu = if g < 0 { g + 65536 } else { g }
+                        gu.to_u16()
+                    }
+                } else {
+                    0
                 }
-                let g = (raw_g.to_i32() + s.id_delta) % 65536
-                let gu = if g < 0 { g + 65536 } else { g }
-                return gu.to_u16()
             }
-            return 0
+            if gid != 0 {
+                bmp_gid[cp.to_u64()] = gid
+            }
+            if cp == 0xFFFF {
+                break
+            }
+            cp += 1
         }
     }
-    0
+
+    let ng = font.num_glyphs.to_u64()
+    let nh = font.num_hmetrics.to_u64()
+    let widths_1000: Vec<i64> = Vec.with_capacity(ng)
+    let last_w: i64 = 500
+    for gid in 0..ng {
+        let w = if gid < nh {
+            let pos = font.hmtx_off + gid * 4
+            if pos + 2 <= font.raw.len() {
+                let aw = be_u16(font.raw, pos).to_i64()
+                let scaled = (aw * 1000) / font.units_per_em
+                last_w = scaled
+                scaled
+            } else {
+                last_w
+            }
+        } else {
+            last_w
+        }
+        widths_1000.push(w)
+    }
+
+    let compressed_ttf = std.compress.deflate.deflate_zlib(font.raw)
+    CachedPdfFont {
+        units_per_em: font.units_per_em,
+        ascent_1000: (font.ascent * 1000) / font.units_per_em,
+        descent_1000: (font.descent * 1000) / font.units_per_em,
+        xmin_1000: (font.xmin * 1000) / font.units_per_em,
+        ymin_1000: (font.ymin * 1000) / font.units_per_em,
+        xmax_1000: (font.xmax * 1000) / font.units_per_em,
+        ymax_1000: (font.ymax * 1000) / font.units_per_em,
+        num_glyphs: font.num_glyphs,
+        raw_len: font.raw.len(),
+        compressed_ttf,
+        widths_1000,
+        bmp_gid,
+    }
 }
 
-priv fn ttf_gid_width_1000(font: TtfFont, gid: u16) -> i64 {
-    let idx = if gid < font.num_hmetrics { gid.to_u64() } else { (font.num_hmetrics - 1).to_u64() }
-    let pos = font.hmtx_off + idx * 4
-    if pos + 2 > font.raw.len() {
-        return 500
+pub fn load_cached_khmer_font() -> Option<CachedPdfFont> needs { std.sys.Fs } {
+    match load_system_khmer_font() {
+        .Some(f) => .Some(cached_font_from_ttf(f))
+        .None => .None
     }
-    let aw = be_u16(font.raw, pos).to_i64()
-    (aw * 1000) / font.units_per_em
+}
+
+pub fn load_pdf_font_cache() -> PdfFontCache needs { std.sys.Fs } {
+    PdfFontCache { font: load_cached_khmer_font() }
+}
+
+pub fn empty_pdf_font_cache() -> PdfFontCache {
+    PdfFontCache { font: .None }
+}
+
+@inline
+priv fn cached_lookup_gid(font: view CachedPdfFont, cp: u32) -> u16 {
+    if cp < 65536 {
+        font.bmp_gid[cp.to_u64()]
+    } else {
+        0
+    }
+}
+
+@inline
+priv fn cached_gid_width_1000(font: view CachedPdfFont, gid: u16) -> i64 {
+    let idx = gid.to_u64()
+    if idx < font.widths_1000.len() {
+        font.widths_1000[idx]
+    } else if !font.widths_1000.is_empty() {
+        font.widths_1000[font.widths_1000.len() - 1]
+    } else {
+        500
+    }
 }
 
 priv fn fallback_char_width_1000(cp: u32) -> i64 {
@@ -275,21 +369,28 @@ priv fn fallback_char_width_1000(cp: u32) -> i64 {
     }
 }
 
-priv fn measure_text_milli(font_opt: Option<TtfFont>, s: str, font_size: i64, is_mono: bool) -> i64 {
+priv fn measure_text_milli(font_opt: Option<view CachedPdfFont>, s: str, font_size: i64, is_mono: bool) -> i64 {
     let total_1000: i64 = 0
     let pos: u64 = 0
-    while pos < s.len() {
-        let dec = std.text.decode_char(s, pos)
-        if dec.len == 0 {
-            break
+    let slen = s.len()
+    while pos < slen {
+        let b = s.byte(pos)
+        let cp: u32 = if b < 128 {
+            pos += 1
+            b.to_u32()
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            if dec.len == 0 {
+                break
+            }
+            pos += dec.len
+            dec.c
         }
-        let cp = dec.c
-        pos += dec.len
         if is_mono {
             total_1000 += 600
         } else if font_opt is .Some(font) {
-            let gid = ttf_lookup_gid(font, cp)
-            total_1000 += ttf_gid_width_1000(font, gid)
+            let gid = cached_lookup_gid(font, cp)
+            total_1000 += cached_gid_width_1000(font, gid)
         } else {
             total_1000 += fallback_char_width_1000(cp)
         }
@@ -311,24 +412,29 @@ priv fn is_ascii_only(s: str) -> bool {
 }
 
 priv fn wrap_line_to_width(
-    font_opt: Option<TtfFont>,
+    font_opt: Option<view CachedPdfFont>,
     text: str,
     max_w_milli: i64,
     font_size: i64,
     is_mono: bool,
 ) -> Vec<str> {
     let lines: Vec<str> = []
-    let clean = text.replace("\r", "")
+    let clean = if std.bytes.find_byte(text, 0, text.len(), 13) < text.len() {
+        text.replace("\r", "")
+    } else {
+        text.clone()
+    }
     if clean.trim().is_empty() {
         return lines
     }
+    let clen = clean.len()
     let start: u64 = 0
-    while start < clean.len() {
+    while start < clen {
         // Skip leading ASCII spaces on wrapped lines
-        while start < clean.len() && clean.byte(start) == 32 {
+        while start < clen && clean.byte(start) == 32 {
             start += 1
         }
-        if start >= clean.len() {
+        if start >= clen {
             break
         }
         let pos = start
@@ -336,17 +442,22 @@ priv fn wrap_line_to_width(
         let last_break: Option<u64> = .None
         let last_safe_cluster: u64 = start
 
-        while pos < clean.len() {
-            let dec = std.text.decode_char(clean, pos)
-            if dec.len == 0 {
-                break
+        while pos < clen {
+            let b = clean.byte(pos)
+            let (cp, next_pos): (u32, u64) = if b < 128 {
+                (b.to_u32(), pos + 1)
+            } else {
+                let dec = std.text.decode_char(clean, pos)
+                if dec.len == 0 {
+                    break
+                }
+                let dc: u32 = dec.c
+                (dc, pos + dec.len)
             }
-            let cp = dec.c
-            let next_pos = pos + dec.len
             let cw = if is_mono {
                 600
             } else if font_opt is .Some(font) {
-                ttf_gid_width_1000(font, ttf_lookup_gid(font, cp))
+                cached_gid_width_1000(font, cached_lookup_gid(font, cp))
             } else {
                 fallback_char_width_1000(cp)
             }
@@ -369,9 +480,9 @@ priv fn wrap_line_to_width(
                 last_break = .Some(next_pos)
             }
             pos = next_pos
-            if pos >= clean.len() {
-                lines.push(clean[start..clean.len()].trim())
-                start = clean.len()
+            if pos >= clen {
+                lines.push(clean[start..clen].trim())
+                start = clen
                 break
             }
         }
@@ -380,7 +491,7 @@ priv fn wrap_line_to_width(
 }
 
 priv fn render_inline_text(mut inl: md.Inlines, slice: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(slice.len)
     inl.parse(slice, |ev| {
         match ev {
             .Text { text } => out.push_bytes(text)
@@ -520,26 +631,47 @@ priv fn parse_markdown_items(md_src: str, has_unicode_font: bool) -> Vec<PdfItem
     items
 }
 
+@inline
+priv fn push_hex4(mut out: std.bytes.Bytes, val: u16) {
+    let hex: [u8] = b"0123456789ABCDEF"
+    let v = val.to_u64()
+    out.push_byte(hex[(v >> 12) & 15])
+    out.push_byte(hex[(v >> 8) & 15])
+    out.push_byte(hex[(v >> 4) & 15])
+    out.push_byte(hex[v & 15])
+}
+
 priv fn push_pdf_hex_text(
     mut out: std.bytes.Bytes,
-    font: TtfFont,
+    font: view CachedPdfFont,
     s: str,
-    mut used_gids: Map<u16, u32>,
+    mut used_cp: Vec<u32>,
+    mut used_list: Vec<u16>,
 ) {
     out.push_byte(60)
     let pos: u64 = 0
-    while pos < s.len() {
-        let dec = std.text.decode_char(s, pos)
-        if dec.len == 0 {
-            break
+    let slen = s.len()
+    let cap = used_cp.len()
+    while pos < slen {
+        let b = s.byte(pos)
+        let cp: u32 = if b < 128 {
+            pos += 1
+            b.to_u32()
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            if dec.len == 0 {
+                break
+            }
+            pos += dec.len
+            dec.c
         }
-        let cp: u32 = dec.c
-        pos += dec.len
-        let gid = ttf_lookup_gid(font, cp)
-        if !used_gids.contains(gid) {
-            used_gids.insert(gid, cp)
+        let gid = cached_lookup_gid(font, cp)
+        let gidx = gid.to_u64()
+        if gidx < cap && used_cp[gidx] == 0 {
+            used_cp[gidx] = if cp == 0 { 32 } else { cp }
+            used_list.push(gid)
         }
-        out.push_hex(gid.to_u64(), 4, std.enc.Case.Upper)
+        push_hex4(mut out, gid)
     }
     out.push_byte(62)
 }
@@ -547,21 +679,28 @@ priv fn push_pdf_hex_text(
 priv fn push_pdf_ascii_text(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(40)
     let pos: u64 = 0
-    while pos < s.len() {
+    let slen = s.len()
+    while pos < slen {
+        let b = s.byte(pos)
+        if b < 128 {
+            pos += 1
+            if b == 40 || b == 41 || b == 92 {
+                out.push_byte(92)
+                out.push_byte(b)
+            } else if b >= 32 && b <= 126 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(63)
+            }
+            continue
+        }
         let dec = std.text.decode_char(s, pos)
         if dec.len == 0 {
             break
         }
         let cp = dec.c
         pos += dec.len
-        if cp == 40 || cp == 41 || cp == 92 {
-            out.push_byte(92)
-            out.push_byte(cp.to_u8())
-        } else if cp >= 32 && cp <= 126 {
-            out.push_byte(cp.to_u8())
-        } else if cp == 0x2022 {
-            out.push_byte(45)
-        } else if cp == 0x2013 || cp == 0x2014 {
+        if cp == 0x2022 || cp == 0x2013 || cp == 0x2014 {
             out.push_byte(45)
         } else if cp == 0x2018 || cp == 0x2019 {
             out.push_byte(39)
@@ -578,29 +717,40 @@ priv fn push_pdf_ascii_text(mut out: std.bytes.Bytes, s: str) {
 
 priv fn draw_text_line(
     mut ps: std.bytes.Bytes,
-    font_opt: Option<TtfFont>,
-    mut used_gids: Map<u16, u32>,
+    font_opt: Option<view CachedPdfFont>,
+    mut used_cp: Vec<u32>,
+    mut used_list: Vec<u16>,
     font_key: str,
     size_pt: i64,
     x_pt: i64,
     y_pt: i64,
-    r: str,
-    g: str,
-    b: str,
+    rgb: str,
     bold_stroke: bool,
     text: str,
 ) {
     let use_cid = font_opt.is_some() && font_key == "/F1"
-    ps.push_str("BT\n$font_key $size_pt Tf\n$r $g $b rg\n")
+    ps.push_str("BT\n")
+    ps.push_str(font_key)
+    ps.push_byte(32)
+    ps.push_i64(size_pt)
+    ps.push_str(" Tf\n")
+    ps.push_str(rgb)
+    ps.push_str(" rg\n")
     if bold_stroke && use_cid {
-        ps.push_str("2 Tr 0.25 w $r $g $b RG\n")
+        ps.push_str("2 Tr 0.25 w ")
+        ps.push_str(rgb)
+        ps.push_str(" RG\n")
     } else {
         ps.push_str("0 Tr\n")
     }
-    ps.push_str("1 0 0 1 $x_pt $y_pt Tm\n")
+    ps.push_str("1 0 0 1 ")
+    ps.push_i64(x_pt)
+    ps.push_byte(32)
+    ps.push_i64(y_pt)
+    ps.push_str(" Tm\n")
     if font_opt is .Some(font) {
         if use_cid {
-            push_pdf_hex_text(mut ps, font, text, mut used_gids)
+            push_pdf_hex_text(mut ps, font, text, mut used_cp, mut used_list)
         } else {
             push_pdf_ascii_text(mut ps, text)
         }
@@ -610,30 +760,24 @@ priv fn draw_text_line(
     ps.push_str(" Tj\n0 Tr\nET\n")
 }
 
-priv fn build_tounicode_cmap(used_gids: Map<u16, u32>) -> Vec<u8> {
-    let gids = used_gids.keys_view()
-    let sorted: Vec<u16> = Vec.with_capacity(gids.len())
-    for i in 0..gids.len() {
-        sorted.push(gids[i])
-    }
-    sorted.sort()
-
-    let out = std.bytes.Bytes.with_capacity(512 + sorted.len() * 20)
+priv fn build_tounicode_cmap(used_cp: [u32], sorted_gids: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512 + sorted_gids.len * 20)
     out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
 
     let idx: u64 = 0
-    while idx < sorted.len() {
-        let rem = sorted.len() - idx
+    while idx < sorted_gids.len {
+        let rem = sorted_gids.len - idx
         let chunk = if rem > 100 { 100 } else { rem }
         out.push_u64(chunk)
         out.push_str(" beginbfchar\n")
         for j in 0..chunk {
-            let gid = sorted[idx + j]
-            let cp = used_gids.get_cloned(gid) ?? 32
+            let gid = sorted_gids[idx + j]
+            let gidx = gid.to_u64()
+            let cp: u32 = if gidx < used_cp.len { used_cp[gidx] } else { 32 }
             out.push_byte(60)
-            out.push_hex(gid.to_u64(), 4, std.enc.Case.Upper)
+            push_hex4(mut out, gid)
             out.push_str("> <")
-            out.push_hex(cp.to_u64(), 4, std.enc.Case.Upper)
+            push_hex4(mut out, cp.to_u16())
             out.push_str(">\n")
         }
         out.push_str("endbfchar\n")
@@ -643,19 +787,11 @@ priv fn build_tounicode_cmap(used_gids: Map<u16, u32>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn build_widths_array(font: TtfFont, used_gids: Map<u16, u32>) -> str {
-    let gids = used_gids.keys_view()
-    let sorted: Vec<u16> = Vec.with_capacity(gids.len())
-    for i in 0..gids.len() {
-        sorted.push(gids[i])
-    }
-    sorted.sort()
-
-    let out = std.bytes.Bytes.with_capacity(sorted.len() * 14 + 16)
+priv fn push_widths_array(mut out: std.bytes.Bytes, font: view CachedPdfFont, sorted_gids: [u16]) {
     out.push_byte(91)
-    for i in 0..sorted.len() {
-        let gid = sorted[i]
-        let w = ttf_gid_width_1000(font, gid)
+    for i in 0..sorted_gids.len {
+        let gid = sorted_gids[i]
+        let w = cached_gid_width_1000(font, gid)
         if i > 0 {
             out.push_byte(32)
         }
@@ -665,19 +801,19 @@ priv fn build_widths_array(font: TtfFont, used_gids: Map<u16, u32>) -> str {
         out.push_byte(93)
     }
     out.push_byte(93)
-    out.to_str() ?? "[]"
 }
 
 priv fn push_xref_entry(mut out: std.bytes.Bytes, off: u64) {
-    let s = std.text.show(off)
-    for _ in s.len()..10 {
-        out.push_byte(48)
+    let d: u64 = 1_000_000_000
+    for _ in 0..10 {
+        let digit = (off / d) % 10
+        out.push_byte((48 + digit).to_u8())
+        d = d / 10
     }
-    out.push_str(s)
     out.push_str(" 00000 n \n")
 }
 
-pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfFont>) -> Vec<u8> {
+pub fn markdown_to_pdf_cached(title: str, md_text: str, font_opt: Option<view CachedPdfFont>) -> Vec<u8> {
     let has_ttf = font_opt.is_some()
     let items = parse_markdown_items(md_text, has_ttf)
 
@@ -693,8 +829,14 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
         items = with_title
     }
 
-    let used_gids: Map<u16, u32> = Map.new()
-    used_gids.insert(0, 32)
+    let glyph_cap: u64 = match font_opt {
+        .Some(f) => if f.widths_1000.len() > 0 { f.widths_1000.len() } else { 1 }
+        .None => 1
+    }
+    let used_cp = Vec.filled(glyph_cap, 0u32)
+    let used_list: Vec<u16> = Vec.with_capacity(128)
+    used_cp[0] = 32
+    used_list.push(0)
 
     let pages: Vec<PageStream> = []
     let cur_buf = std.bytes.Bytes.with_capacity(4096)
@@ -714,7 +856,15 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                 }
                 let ry = cur_y - 4
                 let rx2 = PAGE_W - MARGIN_R
-                cur_buf.push_str("0.82 0.85 0.89 RG 0.6 w $MARGIN_L $ry m $rx2 $ry l S\n")
+                cur_buf.push_str("0.82 0.85 0.89 RG 0.6 w ")
+                cur_buf.push_i64(MARGIN_L)
+                cur_buf.push_byte(32)
+                cur_buf.push_i64(ry)
+                cur_buf.push_str(" m ")
+                cur_buf.push_i64(rx2)
+                cur_buf.push_byte(32)
+                cur_buf.push_i64(ry)
+                cur_buf.push_str(" l S\n")
                 cur_y -= 14
             }
             .Heading1 => {
@@ -731,11 +881,19 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                 cur_y -= 4
                 for j in 0..wrapped.len() {
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.08", "0.12", "0.20", true, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, fkey, fsize, MARGIN_L, cur_y, "0.08 0.12 0.20", true, wrapped[j])
                 }
                 let uy = cur_y - 5
                 let rx2 = PAGE_W - MARGIN_R
-                cur_buf.push_str("0.20 0.42 0.72 RG 1.1 w $MARGIN_L $uy m $rx2 $uy l S\n")
+                cur_buf.push_str("0.20 0.42 0.72 RG 1.1 w ")
+                cur_buf.push_i64(MARGIN_L)
+                cur_buf.push_byte(32)
+                cur_buf.push_i64(uy)
+                cur_buf.push_str(" m ")
+                cur_buf.push_i64(rx2)
+                cur_buf.push_byte(32)
+                cur_buf.push_i64(uy)
+                cur_buf.push_str(" l S\n")
                 cur_y -= 14
             }
             .Heading2 => {
@@ -752,7 +910,7 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                 cur_y -= 8
                 for j in 0..wrapped.len() {
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.12", "0.24", "0.42", true, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, fkey, fsize, MARGIN_L, cur_y, "0.12 0.24 0.42", true, wrapped[j])
                 }
                 cur_y -= 6
             }
@@ -770,7 +928,7 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                 cur_y -= 5
                 for j in 0..wrapped.len() {
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.18", "0.22", "0.30", true, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, fkey, fsize, MARGIN_L, cur_y, "0.18 0.22 0.30", true, wrapped[j])
                 }
                 cur_y -= 4
             }
@@ -787,7 +945,7 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                         cur_y = PAGE_H - MARGIN_T
                     }
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x, cur_y, "0.12", "0.14", "0.18", false, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, "/F1", fsize, x, cur_y, "0.12 0.14 0.18", false, wrapped[j])
                 }
                 cur_y -= 5
             }
@@ -811,10 +969,10 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                     }
                     cur_y -= leading
                     if j == 0 {
-                        draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x_bullet, cur_y, "0.20", "0.42", "0.72", false, item.prefix)
+                        draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, "/F1", fsize, x_bullet, cur_y, "0.20 0.42 0.72", false, item.prefix)
                     }
                     if !wrapped[j].is_empty() {
-                        draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x_text, cur_y, "0.12", "0.14", "0.18", false, wrapped[j])
+                        draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, "/F1", fsize, x_text, cur_y, "0.12 0.14 0.18", false, wrapped[j])
                     }
                 }
                 cur_y -= 3
@@ -834,9 +992,17 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                     let bar_x = MARGIN_L + item.indent
                     let bar_top = cur_y - 2
                     let bar_bot = cur_y - leading
-                    cur_buf.push_str("0.68 0.75 0.85 RG 2.0 w $bar_x $bar_top m $bar_x $bar_bot l S\n")
+                    cur_buf.push_str("0.68 0.75 0.85 RG 2.0 w ")
+                    cur_buf.push_i64(bar_x)
+                    cur_buf.push_byte(32)
+                    cur_buf.push_i64(bar_top)
+                    cur_buf.push_str(" m ")
+                    cur_buf.push_i64(bar_x)
+                    cur_buf.push_byte(32)
+                    cur_buf.push_i64(bar_bot)
+                    cur_buf.push_str(" l S\n")
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x, cur_y, "0.30", "0.35", "0.42", false, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, "/F1", fsize, x, cur_y, "0.30 0.35 0.42", false, wrapped[j])
                 }
                 cur_y -= 5
             }
@@ -860,9 +1026,17 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
                     let bx = MARGIN_L + 4
                     let bw = PAGE_W - MARGIN_L - MARGIN_R - 8
                     let by = cur_y - leading - 1
-                    cur_buf.push_str("0.95 0.96 0.98 rg $bx $by $bw $leading re f\n")
+                    cur_buf.push_str("0.95 0.96 0.98 rg ")
+                    cur_buf.push_i64(bx)
+                    cur_buf.push_byte(32)
+                    cur_buf.push_i64(by)
+                    cur_buf.push_byte(32)
+                    cur_buf.push_i64(bw)
+                    cur_buf.push_byte(32)
+                    cur_buf.push_i64(leading)
+                    cur_buf.push_str(" re f\n")
                     cur_y -= leading
-                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, x, cur_y + 2, "0.15", "0.18", "0.24", false, wrapped[j])
+                    draw_text_line(mut cur_buf, font_opt, mut used_cp, mut used_list, fkey, fsize, x, cur_y + 2, "0.15 0.18 0.24", false, wrapped[j])
                 }
             }
         }
@@ -870,50 +1044,47 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
     pages.push(PageStream { buf: cur_buf })
 
     let num_pages = pages.len()
-    let footer_fkey = if has_ttf { "/F1" } else { "/F1" }
     for p in 0..num_pages {
         let pno = p + 1
-        let footer = "Page $pno / $num_pages"
+        let f_buf = std.bytes.Bytes.with_capacity(32)
+        f_buf.push_str("Page ")
+        f_buf.push_u64(pno)
+        f_buf.push_str(" / ")
+        f_buf.push_u64(num_pages)
+        let footer = f_buf.to_str() ?? "Page"
         let rx2 = PAGE_W - MARGIN_R
         let fy_line = MARGIN_B - 14
         let fy_text = MARGIN_B - 26
-        pages[p].buf.push_str("0.88 0.90 0.93 RG 0.5 w $MARGIN_L $fy_line m $rx2 $fy_line l S\n")
-        draw_text_line(mut pages[p].buf, font_opt, mut used_gids, footer_fkey, 8, rx2 - 54, fy_text, "0.45", "0.50", "0.58", false, footer)
+        pages[p].buf.push_str("0.88 0.90 0.93 RG 0.5 w ")
+        pages[p].buf.push_i64(MARGIN_L)
+        pages[p].buf.push_byte(32)
+        pages[p].buf.push_i64(fy_line)
+        pages[p].buf.push_str(" m ")
+        pages[p].buf.push_i64(rx2)
+        pages[p].buf.push_byte(32)
+        pages[p].buf.push_i64(fy_line)
+        pages[p].buf.push_str(" l S\n")
+        draw_text_line(mut pages[p].buf, font_opt, mut used_cp, mut used_list, "/F1", 8, rx2 - 54, fy_text, "0.45 0.50 0.58", false, footer)
     }
 
     // Compress all page content streams
     let comp_pages: Vec<Vec<u8>> = Vec.with_capacity(num_pages)
+    let total_page_bytes: u64 = 0
     for p in 0..num_pages {
-        comp_pages.push(std.compress.deflate.deflate_zlib(pages[p].buf.view_of()))
+        let comp = std.compress.deflate.deflate_zlib(pages[p].buf.view_of())
+        total_page_bytes += comp.len()
+        comp_pages.push(move comp)
     }
 
-    // Build PDF 1.4 object table
-    // With TTF:
-    //  1: Catalog
-    //  2: Pages
-    //  3: Type0 /F1
-    //  4: CIDFontType2
-    //  5: FontDescriptor
-    //  6: FontFile2 (compressed TTF)
-    //  7: ToUnicode CMap
-    //  8: /F2 Helvetica-Bold
-    //  9: /F3 Courier
-    //  10..: Page + Content pairs
-    // Without TTF:
-    //  1: Catalog
-    //  2: Pages
-    //  3: /F1 Helvetica
-    //  4: /F2 Helvetica-Bold
-    //  5: /F3 Courier
-    //  6..: Page + Content pairs
     let base_page_obj: u64 = if has_ttf { 10 } else { 6 }
     let total_objs = base_page_obj + num_pages * 2
-    let offsets: Vec<u64> = Vec.with_capacity(total_objs)
-    for _ in 0..total_objs {
-        offsets.push(0)
-    }
+    let offsets = Vec.filled(total_objs, 0u64)
 
-    let pdf_out = std.bytes.Bytes.with_capacity(if has_ttf { 131072 } else { 8192 })
+    let est_cap: u64 = 4096 + total_page_bytes + num_pages * 256 + match font_opt {
+        .Some(f) => f.compressed_ttf.len()
+        .None => 0
+    }
+    let pdf_out = std.bytes.Bytes.with_capacity(est_cap)
     pdf_out.push_str("%PDF-1.4\n%")
     pdf_out.push_byte(0xE2)
     pdf_out.push_byte(0xE3)
@@ -936,19 +1107,14 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
         pdf_out.push_u64(pobj)
         pdf_out.push_str(" 0 R")
     }
-    pdf_out.push_str("] /Count $num_pages >>\nendobj\n")
+    pdf_out.push_str("] /Count ")
+    pdf_out.push_u64(num_pages)
+    pdf_out.push_str(" >>\nendobj\n")
 
     if font_opt is .Some(font) {
-        let widths_str = build_widths_array(font, used_gids)
-        let tounicode_raw = build_tounicode_cmap(used_gids)
+        used_list.sort()
+        let tounicode_raw = build_tounicode_cmap(used_cp, used_list)
         let tounicode_comp = std.compress.deflate.deflate_zlib(tounicode_raw)
-        let ttf_comp = std.compress.deflate.deflate_zlib(font.raw)
-        let scale_asc = (font.ascent * 1000) / font.units_per_em
-        let scale_desc = (font.descent * 1000) / font.units_per_em
-        let sx1 = (font.xmin * 1000) / font.units_per_em
-        let sy1 = (font.ymin * 1000) / font.units_per_em
-        let sx2 = (font.xmax * 1000) / font.units_per_em
-        let sy2 = (font.ymax * 1000) / font.units_per_em
 
         // 3: Type0 /F1
         offsets[3] = pdf_out.len()
@@ -956,21 +1122,41 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
 
         // 4: CIDFontType2
         offsets[4] = pdf_out.len()
-        pdf_out.push_str("4 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /KhmerSangamMN /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /DW 500 /W $widths_str /CIDToGIDMap /Identity >>\nendobj\n")
+        pdf_out.push_str("4 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /KhmerSangamMN /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /DW 500 /W ")
+        push_widths_array(mut pdf_out, font, used_list)
+        pdf_out.push_str(" /CIDToGIDMap /Identity >>\nendobj\n")
 
         // 5: FontDescriptor
         offsets[5] = pdf_out.len()
-        pdf_out.push_str("5 0 obj\n<< /Type /FontDescriptor /FontName /KhmerSangamMN /Flags 32 /FontBBox [$sx1 $sy1 $sx2 $sy2] /ItalicAngle 0 /Ascent $scale_asc /Descent $scale_desc /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>\nendobj\n")
+        pdf_out.push_str("5 0 obj\n<< /Type /FontDescriptor /FontName /KhmerSangamMN /Flags 32 /FontBBox [")
+        pdf_out.push_i64(font.xmin_1000)
+        pdf_out.push_byte(32)
+        pdf_out.push_i64(font.ymin_1000)
+        pdf_out.push_byte(32)
+        pdf_out.push_i64(font.xmax_1000)
+        pdf_out.push_byte(32)
+        pdf_out.push_i64(font.ymax_1000)
+        pdf_out.push_str("] /ItalicAngle 0 /Ascent ")
+        pdf_out.push_i64(font.ascent_1000)
+        pdf_out.push_str(" /Descent ")
+        pdf_out.push_i64(font.descent_1000)
+        pdf_out.push_str(" /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>\nendobj\n")
 
-        // 6: FontFile2
+        // 6: FontFile2 (pre-compressed once in CachedPdfFont!)
         offsets[6] = pdf_out.len()
-        pdf_out.push_str("6 0 obj\n<< /Length ${ttf_comp.len()} /Length1 ${font.raw.len()} /Filter /FlateDecode >>\nstream\n")
-        pdf_out.push_bytes(ttf_comp)
+        pdf_out.push_str("6 0 obj\n<< /Length ")
+        pdf_out.push_u64(font.compressed_ttf.len())
+        pdf_out.push_str(" /Length1 ")
+        pdf_out.push_u64(font.raw_len)
+        pdf_out.push_str(" /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_bytes(font.compressed_ttf)
         pdf_out.push_str("\nendstream\nendobj\n")
 
         // 7: ToUnicode
         offsets[7] = pdf_out.len()
-        pdf_out.push_str("7 0 obj\n<< /Length ${tounicode_comp.len()} /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_str("7 0 obj\n<< /Length ")
+        pdf_out.push_u64(tounicode_comp.len())
+        pdf_out.push_str(" /Filter /FlateDecode >>\nstream\n")
         pdf_out.push_bytes(tounicode_comp)
         pdf_out.push_str("\nendstream\nendobj\n")
 
@@ -1005,30 +1191,58 @@ pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfF
         let pobj = base_page_obj + p * 2
         let cobj = pobj + 1
         offsets[pobj] = pdf_out.len()
-        pdf_out.push_str("$pobj 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $PAGE_W $PAGE_H] /Resources << /Font $font_dict >> /Contents $cobj 0 R >>\nendobj\n")
+        pdf_out.push_u64(pobj)
+        pdf_out.push_str(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        pdf_out.push_i64(PAGE_W)
+        pdf_out.push_byte(32)
+        pdf_out.push_i64(PAGE_H)
+        pdf_out.push_str("] /Resources << /Font ")
+        pdf_out.push_str(font_dict)
+        pdf_out.push_str(" >> /Contents ")
+        pdf_out.push_u64(cobj)
+        pdf_out.push_str(" 0 R >>\nendobj\n")
 
         offsets[cobj] = pdf_out.len()
         let stream = comp_pages[p]
-        pdf_out.push_str("$cobj 0 obj\n<< /Length ${stream.len()} /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_u64(cobj)
+        pdf_out.push_str(" 0 obj\n<< /Length ")
+        pdf_out.push_u64(stream.len())
+        pdf_out.push_str(" /Filter /FlateDecode >>\nstream\n")
         pdf_out.push_bytes(stream)
         pdf_out.push_str("\nendstream\nendobj\n")
     }
 
     let xref_pos = pdf_out.len()
-    pdf_out.push_str("xref\n0 $total_objs\n0000000000 65535 f \n")
+    pdf_out.push_str("xref\n0 ")
+    pdf_out.push_u64(total_objs)
+    pdf_out.push_str("\n0000000000 65535 f \n")
     for i in 1..total_objs {
         push_xref_entry(mut pdf_out, offsets[i])
     }
-    pdf_out.push_str("trailer\n<< /Size $total_objs /Root 1 0 R >>\nstartxref\n$xref_pos\n%%EOF\n")
+    pdf_out.push_str("trailer\n<< /Size ")
+    pdf_out.push_u64(total_objs)
+    pdf_out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    pdf_out.push_u64(xref_pos)
+    pdf_out.push_str("\n%%EOF\n")
     std.bytes.Bytes.into_vec(move pdf_out)
 }
 
-pub fn markdown_to_pdf(title: str, md_text: str) -> Vec<u8> needs { std.sys.Fs } {
-    let font_opt = load_system_khmer_font()
-    markdown_to_pdf_with_font(title, md_text, font_opt)
+pub fn markdown_to_pdf_with_cache(title: str, md_text: str, cache: view PdfFontCache) -> Vec<u8> {
+    match cache.font {
+        .Some(f) => markdown_to_pdf_cached(title, md_text, .Some(f))
+        .None => markdown_to_pdf_cached(title, md_text, .None)
+    }
 }
 
-pub fn export_markdown_file_to_pdf(input_path: str, output_path: str) -> u64 needs { std.sys.Fs } fails { TapeError } {
+pub fn markdown_to_pdf(title: str, md_text: str) -> Vec<u8> needs { std.sys.Fs } {
+    let font_opt = load_cached_khmer_font()
+    match font_opt {
+        .Some(f) => markdown_to_pdf_cached(title, md_text, .Some(f))
+        .None => markdown_to_pdf_cached(title, md_text, .None)
+    }
+}
+
+priv fn read_md_title_and_text(input_path: str) -> (str, str) needs { std.sys.Fs } fails { TapeError } {
     let md_text = try { std.sys.Fs.read_text(input_path)? } catch {
         std.sys.IoError { .. } => fail TapeError { message: "cannot read '$input_path': I/O error" }
         std.Malformed { .. } => fail TapeError { message: "cannot read '$input_path': invalid UTF-8" }
@@ -1043,9 +1257,28 @@ pub fn export_markdown_file_to_pdf(input_path: str, output_path: str) -> u64 nee
     } else {
         fname.clone()
     }
-    let pdf_bytes = markdown_to_pdf(title, md_text)
+    (title, md_text)
+}
+
+priv fn write_pdf_bytes_atomic(output_path: str, pdf_bytes: [u8]) -> u64 needs { std.sys.Fs } fails { TapeError } {
     try { std.sys.Fs.write_atomic(output_path, pdf_bytes)? } catch {
         e => fail TapeError { message: "cannot write '$output_path': ${std.text.show(e)}" }
     }
-    pdf_bytes.len()
+    pdf_bytes.len
+}
+
+pub fn export_markdown_file_to_pdf_cached(
+    input_path: str,
+    output_path: str,
+    font_opt: Option<view CachedPdfFont>,
+) -> u64 needs { std.sys.Fs } fails { TapeError } {
+    let (title, md_text) = read_md_title_and_text(input_path)?
+    let pdf_bytes = markdown_to_pdf_cached(title, md_text, font_opt)
+    write_pdf_bytes_atomic(output_path, pdf_bytes)?
+}
+
+pub fn export_markdown_file_to_pdf(input_path: str, output_path: str) -> u64 needs { std.sys.Fs } fails { TapeError } {
+    let (title, md_text) = read_md_title_and_text(input_path)?
+    let pdf_bytes = markdown_to_pdf(title, md_text)
+    write_pdf_bytes_atomic(output_path, pdf_bytes)?
 }
